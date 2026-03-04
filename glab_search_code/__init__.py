@@ -13,6 +13,7 @@ Examples:
 import argparse
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -280,7 +281,24 @@ class GitLabSearcher:
         # projects have files with the same name. Double underscores for path
         # separators are visually distinct and filesystem-safe.
         combined = f"{project_path}__{file_path}"
-        return re.sub(r"[^a-zA-Z0-9._-]", "_", combined.replace("/", "__"))
+        sanitized = re.sub(r"[^a-zA-Z0-9._-]", "_", combined.replace("/", "__"))
+
+        # Most filesystems (ext4, btrfs, xfs) limit filenames to 255 bytes.
+        # Truncate long names but append a hash to avoid collisions.
+        max_bytes = 255
+        if len(sanitized.encode("utf-8")) > max_bytes:
+            name_hash = hashlib.sha1(sanitized.encode("utf-8")).hexdigest()[:12]
+            # Preserve file extension for easier identification
+            ext = ""
+            dot_idx = sanitized.rfind(".")
+            if dot_idx > 0:
+                ext = sanitized[dot_idx:]
+            # Leave room for: hash (12) + separator (2) + extension
+            budget = max_bytes - len(ext.encode("utf-8")) - 14
+            truncated = sanitized[:budget]
+            sanitized = f"{truncated}__{name_hash}{ext}"
+
+        return sanitized
 
     async def download_file(self, item: dict, semaphore: asyncio.Semaphore) -> dict:
         # Semaphore limits concurrent downloads to prevent overwhelming the GitLab API
@@ -291,74 +309,84 @@ class GitLabSearcher:
             file_path = item["filename"]
             ref = item["ref"]
 
-            project_path = await self.get_project_path(project_id)
-            sanitized = self.sanitize_filename(project_path, file_path)
-            output_file = self.output_dir / sanitized
-
-            # Skipping existing files allows resuming interrupted downloads and avoids
-            # wasted bandwidth on re-running the same search query.
-            if output_file.exists():
-                self.log(f"SKIP: {project_path}/{file_path} (file already exists)")
-                return {"status": "SKIP", "project_path": project_path, "file_path": file_path}
-
-            # Retry loop specifically handles HTTP 429 (rate limit) errors with
-            # exponential backoff, which is the most common failure mode with parallel
-            # downloads. Non-rate-limit errors fail fast without retries.
-            for retry in range(self.max_retries):
-                # URL encoding is required because file paths can contain special characters
-                # like spaces, which break the GitLab API if not properly encoded.
-                encoded_path = quote(file_path, safe="")
-                stdout, stderr, code = await self.run_glab(
-                    "api", f"projects/{project_id}/repository/files/{encoded_path}?ref={ref}"
-                )
-
-                if code == 0:
-                    try:
-                        # GitLab returns file content base64-encoded, requiring decode
-                        # before writing to disk.
-                        file_data = json.loads(stdout)
-                        content = base64.b64decode(file_data["content"])
-                        output_file.write_bytes(content)
-
-                        if retry > 0:
-                            self.log(f"OK: {project_path}/{file_path} (after {retry} retries)")
-                        else:
-                            self.log(f"OK: {project_path}/{file_path}")
-
-                        return {
-                            "status": "OK",
-                            "project_id": project_id,
-                            "project_path": project_path,
-                            "file_path": file_path,
-                            "ref": ref,
-                            "output_file": sanitized,
-                        }
-                    except (json.JSONDecodeError, KeyError) as e:
-                        self.log(f"FAIL: {project_path}/{file_path} - Error: Parse error {e}")
-                        return {"status": "FAIL", "project_path": project_path, "file_path": file_path}
-
-                # Only retry on 429 errors (rate limiting). Other errors (403, 404, etc.)
-                # are permanent and should not be retried.
-                if "429" in stderr and retry < self.max_retries - 1:
-                    # Exponential backoff reduces API load and increases success rate
-                    # on subsequent retries after rate limit window expires.
-                    sleep_time = self.retry_delay * (retry + 1)
-                    self.log(
-                        f"RETRY: {project_path}/{file_path} - Rate limited, retry {retry + 1}/{self.max_retries} after {sleep_time}s"
-                    )
-                    await asyncio.sleep(sleep_time)
-                    continue
-
-                error_msg = stderr.strip().split("\n")[0] if stderr else "unknown error"
-                if retry >= self.max_retries - 1:
-                    self.log(
-                        f"FAIL: {project_path}/{file_path} - Error: {error_msg} (gave up after {self.max_retries} retries)"
-                    )
-                else:
-                    self.log(f"FAIL: {project_path}/{file_path} - Error: {error_msg}")
+            try:
+                return await self._download_file_inner(project_id, file_path, ref)
+            except Exception as e:
+                # Catch-all prevents one file's error (e.g. OSError for long filenames)
+                # from crashing the entire download batch via asyncio.as_completed.
+                project_path = self.project_cache.get(project_id, f"project-{project_id}")
+                self.log(f"FAIL: {project_path}/{file_path} - Error: {type(e).__name__}: {e}")
                 return {"status": "FAIL", "project_path": project_path, "file_path": file_path}
 
+    async def _download_file_inner(self, project_id: str, file_path: str, ref: str) -> dict:
+        project_path = await self.get_project_path(project_id)
+        sanitized = self.sanitize_filename(project_path, file_path)
+        output_file = self.output_dir / sanitized
+
+        # Skipping existing files allows resuming interrupted downloads and avoids
+        # wasted bandwidth on re-running the same search query.
+        if output_file.exists():
+            self.log(f"SKIP: {project_path}/{file_path} (file already exists)")
+            return {"status": "SKIP", "project_path": project_path, "file_path": file_path}
+
+        # Retry loop specifically handles HTTP 429 (rate limit) errors with
+        # exponential backoff, which is the most common failure mode with parallel
+        # downloads. Non-rate-limit errors fail fast without retries.
+        for retry in range(self.max_retries):
+            # URL encoding is required because file paths can contain special characters
+            # like spaces, which break the GitLab API if not properly encoded.
+            encoded_path = quote(file_path, safe="")
+            stdout, stderr, code = await self.run_glab(
+                "api", f"projects/{project_id}/repository/files/{encoded_path}?ref={ref}"
+            )
+
+            if code == 0:
+                try:
+                    # GitLab returns file content base64-encoded, requiring decode
+                    # before writing to disk.
+                    file_data = json.loads(stdout)
+                    content = base64.b64decode(file_data["content"])
+                    output_file.write_bytes(content)
+
+                    if retry > 0:
+                        self.log(f"OK: {project_path}/{file_path} (after {retry} retries)")
+                    else:
+                        self.log(f"OK: {project_path}/{file_path}")
+
+                    return {
+                        "status": "OK",
+                        "project_id": project_id,
+                        "project_path": project_path,
+                        "file_path": file_path,
+                        "ref": ref,
+                        "output_file": sanitized,
+                    }
+                except (json.JSONDecodeError, KeyError) as e:
+                    self.log(f"FAIL: {project_path}/{file_path} - Error: Parse error {e}")
+                    return {"status": "FAIL", "project_path": project_path, "file_path": file_path}
+
+            # Only retry on 429 errors (rate limiting). Other errors (403, 404, etc.)
+            # are permanent and should not be retried.
+            if "429" in stderr and retry < self.max_retries - 1:
+                # Exponential backoff reduces API load and increases success rate
+                # on subsequent retries after rate limit window expires.
+                sleep_time = self.retry_delay * (retry + 1)
+                self.log(
+                    f"RETRY: {project_path}/{file_path} - Rate limited, retry {retry + 1}/{self.max_retries} after {sleep_time}s"
+                )
+                await asyncio.sleep(sleep_time)
+                continue
+
+            error_msg = stderr.strip().split("\n")[0] if stderr else "unknown error"
+            if retry >= self.max_retries - 1:
+                self.log(
+                    f"FAIL: {project_path}/{file_path} - Error: {error_msg} (gave up after {self.max_retries} retries)"
+                )
+            else:
+                self.log(f"FAIL: {project_path}/{file_path} - Error: {error_msg}")
             return {"status": "FAIL", "project_path": project_path, "file_path": file_path}
+
+        return {"status": "FAIL", "project_path": project_path, "file_path": file_path}
 
     def print_progress(self, total: int):
         # Real-time progress bar provides feedback during long downloads and helps
