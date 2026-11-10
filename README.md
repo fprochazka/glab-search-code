@@ -1,169 +1,17 @@
 # glab-search-code
 
-A powerful async tool for searching and downloading files from GitLab repositories using the `glab` CLI.
+**This tool has moved.** The `glab-search-code` command now ships in [glab-cli-extras](https://github.com/fprochazka/glab-cli-extras). Its documentation is there.
 
-## Features
-
-- **Async Parallel Downloads**: Configure the number of concurrent workers to optimize download speed
-- **Smart Rate Limiting**: Automatic retry with exponential backoff for rate-limited requests
-- **Project Caching**: Minimizes API calls by caching project information
-- **Resume Support**: Skips already downloaded files when re-running searches
-- **Progress Tracking**: Real-time progress bar with success/skip/fail counters
-- **Detailed Logging**: Complete download log with timestamps and error details
-- **Metadata Export**: JSON file mapping downloaded files to their source locations
-- **Cross-Platform**: Works on Windows, macOS, and Linux
-
-## Prerequisites
-
-- Python 3.12 or higher
-- [glab CLI](https://gitlab.com/gitlab-org/cli) installed and configured
-- Active GitLab authentication via `glab auth login`
-
-## Installation
-
-### Global install (recommended)
-
-[uv](https://docs.astral.sh/uv/) installs the tool in an isolated environment and makes it globally available:
+Replace the command. Both packages install a `glab-search-code` executable, so uninstall this one first:
 
 ```bash
-# Clone the repository
-git clone <repository-url>
-cd glab-search-code
-
-# Install globally with uv
-uv tool install .
-
-# Now you can use it from anywhere
-glab-search-code 'your-search-query' --hostname gitlab.example.com
+uv tool uninstall glab-search-code && uv tool install glab-cli-extras
 ```
 
-To upgrade after making changes:
-```bash
-uv tool upgrade glab-search-code
-```
+What changed for you:
 
-To uninstall:
-```bash
-uv tool uninstall glab-search-code
-```
-
-### For development
-
-```bash
-# Clone the repository
-git clone <repository-url>
-cd glab-search-code
-
-# Install with uv
-uv sync
-
-# Run directly
-uv run glab-search-code 'your-search-query' --hostname gitlab.example.com
-```
-
-## Usage
-
-### Basic Search
-
-```bash
-glab-search-code 'GeneratedValue' --hostname gitlab.example.com
-```
-
-### Custom Worker Count
-
-Increase parallel downloads for faster processing:
-
-```bash
-glab-search-code 'class MyService' --hostname gitlab.example.com --workers 20
-```
-
-### Custom Retry Settings
-
-Adjust retry behavior for rate-limited requests:
-
-```bash
-glab-search-code 'import requests' --hostname gitlab.example.com --max-retries 5
-```
-
-## Command Line Options
-
-- `search_query` (required): The search term to find in GitLab repositories
-- `--hostname` (required): GitLab hostname to search (must be configured in glab)
-- `--workers` (optional): Number of parallel downloads (default: 10, range: 1-50)
-- `--max-retries` (optional): Maximum retries for rate-limited requests (default: 3)
-
-## Output
-
-All downloads are stored in your system's temp directory (e.g., `/tmp/glab-code-search-<timestamp>/` on Unix-like systems, `%TEMP%\glab-code-search-<timestamp>\` on Windows):
-
-- Downloaded files with sanitized names (`project__path__to__file.ext`)
-- `metadata.json`: Maps downloaded files to their GitLab source locations
-- `download.log`: Detailed log of all operations with timestamps
-
-### Useful Commands
-
-After the download completes, the tool suggests useful commands:
-
-```bash
-# View complete download log
-less /tmp/glab-code-search-<timestamp>/download.log
-
-# View only failed downloads
-grep FAIL /tmp/glab-code-search-<timestamp>/download.log
-
-# Search downloaded files
-grep -r 'pattern' /tmp/glab-code-search-<timestamp>
-
-# List unique projects
-jq -r '.[] | .project_path' /tmp/glab-code-search-<timestamp>/metadata.json | sort -u
-```
-
-## Development
-
-### Setup Development Environment
-
-```bash
-# Install dependencies including dev tools
-uv sync
-
-# Run linter
-uv run ruff check glab_search_code
-
-# Format code
-uv run ruff format glab_search_code
-```
-
-### Project Structure
-
-```
-glab-search-code/
-├── glab_search_code/       # Main package
-│   └── __init__.py         # Main script
-├── pyproject.toml          # Project metadata and dependencies
-├── README.md               # This file
-└── .gitignore
-```
-
-## How It Works
-
-1. **Search Phase**: Uses `glab api` to search for files matching your query across all GitLab repositories
-2. **Cache Phase**: Pre-fetches project information in parallel to minimize API calls during downloads
-3. **Download Phase**: Downloads files in parallel with configurable workers, handling rate limits automatically
-
-## Configuration
-
-The tool automatically detects configured GitLab hostnames from your glab configuration file (`~/.config/glab-cli/config.yml`).
-
-To add a new GitLab instance:
-
-```bash
-glab auth login --hostname gitlab.example.com
-```
-
-## License
-
-MIT
-
-## Contributing
-
-Contributions are welcome! Please ensure code passes ruff linting before submitting PRs.
+- **Output dir.** Each run writes a new dir under the glab-cli-extras base dir, `<base>/<host>/-/search/<UTC time>-<query>-<hash>/`, instead of `<temp dir>/glab-code-search-<time>/`. `--output-dir` names the dir. Stdout still ends with the `Output directory:` and `Metadata file:` lines; take the paths from there. Progress goes to stderr.
+- **File layout.** Files keep their repository paths, `files/<project path>/<file path>`, instead of a flat `project__path__file` name. A file that matched on several lines is downloaded once. `metadata.json` entries add `url` and `hits`, the start lines of the matches, and `hits.json` holds every match with its matched lines.
+- **`--max-retries`** is the number of attempts per request, default 5 instead of 3. It also retries a 5xx and a network error, and waits for a rate limit's `Retry-After`.
+- **`--hostname` is optional.** The default is the host of the current directory's repository. glab's `config.yml` is no longer read.
+- **`--project` and `--group`** are new: they search one project or one group. A search across a group or the whole instance needs Advanced search or Exact code search on the GitLab instance; `--project` works without it.
